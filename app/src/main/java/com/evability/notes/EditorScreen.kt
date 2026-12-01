@@ -690,6 +690,10 @@ private fun Viewer(state: EditorState, listState: LazyListState, onAddPage: () -
     }
 }
 
+/** Radio de la bolita de los tiradores de selección y distancia desde la que se agarran (generosa, para el dedo). */
+private const val HANDLE_KNOB_DP = 7f
+private const val HANDLE_REACH_DP = 30f
+
 private const val FLING_BOOST = 1.3f
 
 /**
@@ -1025,27 +1029,6 @@ private fun PageItem(state: EditorState, index: Int, pageWidth: Dp, onTextTap: (
                     val onObject = state.tool in listOf(Tool.SELECT, Tool.TEXT, Tool.STICKER, Tool.POSTIT) && state.hit(index, p0, only = state.tool) != null
                     if (fingerDrawing || onObject) return@awaitEachGesture
 
-                    var cancelled = false
-                    var tapped = false
-                    withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
-                        while (!cancelled) {
-                            val ev = awaitPointerEvent(PointerEventPass.Initial)
-                            val ch = ev.changes.firstOrNull { it.id == down.id }
-                            if (ch == null || !ch.pressed || ev.changes.count { it.pressed } >= 2 ||
-                                (ch.position - down.position).getDistance() > viewConfiguration.touchSlop
-                            ) {
-                                cancelled = true
-                                tapped = ch != null && !ch.pressed
-                            }
-                        }
-                    }
-                    if (cancelled) {
-                        if (tapped) state.textSel = null // un toque corto fuera quita la selección
-                        return@awaitEachGesture
-                    }
-
-                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                    down.consume()
                     var job: Job? = null
                     var pending: Offset? = null
                     // Una sola consulta a la vez: si el dedo se mueve mientras hay una en marcha, solo se guarda el último punto.
@@ -1073,6 +1056,55 @@ private fun PageItem(state: EditorState, index: Int, pageWidth: Dp, onTextTap: (
                             }
                         }
                     }
+
+                    // Tiradores de la selección (barrita con bolita al principio y al final): si el dedo cae en uno, se arrastra para
+                    // ampliar o reducir la selección letra a letra; el otro extremo se queda fijo.
+                    val cur = state.textSel?.takeIf { it.page == index && it.rects.isNotEmpty() }
+                    if (cur != null) {
+                        val first = cur.rects.first(); val last = cur.rects.last()
+                        val knob = HANDLE_KNOB_DP.dp.toPx() / w
+                        val inset = 0.004f
+                        // (punto de grabación, punto dentro de la letra del extremo, punto dentro de la letra del otro extremo)
+                        val startH = Triple(Offset(first.left, first.bottom + knob), Offset(first.left + inset, (first.top + first.bottom) / 2), Offset(last.right - inset, (last.top + last.bottom) / 2))
+                        val endH = Triple(Offset(last.right, last.bottom + knob), Offset(last.right - inset, (last.top + last.bottom) / 2), Offset(first.left + inset, (first.top + first.bottom) / 2))
+                        val reach = HANDLE_REACH_DP.dp.toPx() / w
+                        val hit = listOf(startH, endH).minByOrNull { (it.first - p0).getDistance() }?.takeIf { (it.first - p0).getDistance() <= reach }
+                        if (hit != null) {
+                            down.consume()
+                            val grab = hit.first - hit.second // desfase entre el dedo y la letra, para que el tirador no salte bajo el dedo
+                            while (true) {
+                                val ev = awaitPointerEvent()
+                                val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                ch.consume()
+                                if (!ch.pressed) break
+                                val f = Offset(ch.position.x / w, ch.position.y / w)
+                                select(hit.third, f - grab, false)
+                            }
+                            return@awaitEachGesture
+                        }
+                    }
+
+                    var cancelled = false
+                    var tapped = false
+                    withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                        while (!cancelled) {
+                            val ev = awaitPointerEvent(PointerEventPass.Initial)
+                            val ch = ev.changes.firstOrNull { it.id == down.id }
+                            if (ch == null || !ch.pressed || ev.changes.count { it.pressed } >= 2 ||
+                                (ch.position - down.position).getDistance() > viewConfiguration.touchSlop
+                            ) {
+                                cancelled = true
+                                tapped = ch != null && !ch.pressed
+                            }
+                        }
+                    }
+                    if (cancelled) {
+                        if (tapped) state.textSel = null // un toque corto fuera quita la selección
+                        return@awaitEachGesture
+                    }
+
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    down.consume()
                     select(p0, p0, true)
                     while (true) {
                         val ev = awaitPointerEvent()
@@ -1106,6 +1138,17 @@ private fun PageItem(state: EditorState, index: Int, pageWidth: Dp, onTextTap: (
                 state.textSel?.takeIf { it.page == index }?.let { sel ->
                     val paint = android.graphics.Paint().apply { color = Accent.copy(alpha = 0.35f).toArgb() }
                     sel.rects.forEach { r -> nc.drawRect(r.left * size.width, r.top * size.width, r.right * size.width, r.bottom * size.width, paint) }
+                    if (sel.rects.isNotEmpty()) {
+                        val hp = android.graphics.Paint().apply { color = Accent.toArgb(); isAntiAlias = true; strokeWidth = 2.dp.toPx() }
+                        val knob = HANDLE_KNOB_DP.dp.toPx()
+                        val first = sel.rects.first(); val last = sel.rects.last()
+                        // barrita que acompaña a la letra y bolita debajo, al principio y al final de la selección
+                        listOf(first.left to first, last.right to last).forEach { (x, r) ->
+                            val px = x * size.width
+                            nc.drawLine(px, r.top * size.width, px, r.bottom * size.width, hp)
+                            nc.drawCircle(px, r.bottom * size.width + knob, knob, hp)
+                        }
+                    }
                 }
                 liveRect.value?.let { (a, b) ->
                     val w = size.width
