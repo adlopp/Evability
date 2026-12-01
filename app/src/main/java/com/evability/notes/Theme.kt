@@ -34,14 +34,28 @@ val Surface1: Color get() = if (IsLight) lerp(Bg, Color.White, 0.65f) else lerp(
 val Surface2: Color get() = if (IsLight) lerp(Bg, Color.Black, 0.05f) else lerp(Bg, Color.White, 0.07f)
 val Outline: Color get() = if (IsLight) lerp(Bg, Color.Black, 0.13f) else lerp(Bg, Color.White, 0.14f)
 val OnSurface: Color get() = if (IsLight) Color(0xFF1C1B22) else Color(0xFFE8E8EC)
-val OnSurfaceDim: Color get() = if (IsLight) Color(0xFF6A6872) else Color(0xFF9A9CA6)
+val OnSurfaceDim: Color get() = if (IsLight) Color(0xFF5E5C67) else Color(0xFF9A9CA6)
 
 private fun deepen(c: Color): Color {
     val hsv = FloatArray(3)
     android.graphics.Color.colorToHSV(c.toArgb(), hsv)
     hsv[1] = (hsv[1] * 1.9f + 0.05f).coerceAtMost(0.85f)
-    hsv[2] = 0.74f
-    return Color(android.graphics.Color.HSVToColor(hsv))
+    // Se oscurece hasta que el color se lea (contraste mínimo 4,5:1) sobre el panel más oscuro: menta y limón, que son muy claros, no bastaban con 0,74.
+    val floor = Surface2
+    var v = 0.74f
+    hsv[2] = v
+    var out = Color(android.graphics.Color.HSVToColor(hsv))
+    while (v > 0.3f && contrast(out, floor) < 4.5f) {
+        v -= 0.02f
+        hsv[2] = v
+        out = Color(android.graphics.Color.HSVToColor(hsv))
+    }
+    return out
+}
+
+private fun contrast(a: Color, b: Color): Float {
+    val la = a.luminance(); val lb = b.luminance()
+    return (maxOf(la, lb) + 0.05f) / (minOf(la, lb) + 0.05f)
 }
 
 @Composable

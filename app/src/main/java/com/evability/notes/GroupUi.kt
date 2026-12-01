@@ -57,7 +57,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private val Danger = Color(0xFFFF6B6B)
+private val Danger: Color get() = if (IsLight) Color(0xFFC62828) else Color(0xFFFF6B6B)
 
 /** Foto del grupo: al tocarla se abre la galería y luego el recorte. */
 @Composable

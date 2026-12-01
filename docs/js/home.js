@@ -159,7 +159,7 @@ export function createHome({ openDoc, onTheme }) {
         h('button', { class: 'star' + (d.favorite ? ' on' : ''), 'aria-label': 'Favorito', onclick: async (e) => { e.stopPropagation(); await store.setFavorite([d.id], !d.favorite); refresh(); } }, icon('star', 20))),
       h('div', { class: 'card-info' },
         h('div', { class: 'card-name' }, d.name),
-        h('div', { class: 'dim small' }, `${d.from ? 'de ' + d.from + ' · ' : ''}${total} pág. · ${ago(d.lastOpened)}`)),
+        h('div', { class: 'dim small card-sub' }, `${d.from ? 'de ' + d.from + ' · ' : ''}${total} pág. · ${ago(d.lastOpened)}`)),
       h('button', { class: 'more', 'aria-label': 'Más', onclick: (e) => {
         e.stopPropagation();
         menu(e.currentTarget, [

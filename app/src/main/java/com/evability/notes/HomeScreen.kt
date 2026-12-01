@@ -902,7 +902,8 @@ private fun DocCard(
             }
             Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
                 Text(
-                    doc.name, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    // minLines = 2: el título reserva siempre dos líneas, así todas las tarjetas miden lo mismo
+                    doc.name, minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis,
                     fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OnSurface, lineHeight = 20.sp,
                 )
                 Spacer(Modifier.height(4.dp))

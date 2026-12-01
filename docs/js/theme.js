@@ -40,14 +40,20 @@ function hsvToHex(h, s, v) {
   return toHex([(r + m) * 255, (g + m) * 255, (b + m) * 255]);
 }
 
-/** Sobre fondos claros el color elegido se oscurece/intensifica un poco para que textos e iconos se lean. */
-const deepen = (c) => { const [h, s] = rgbToHsv(hex(c)); return hsvToHex(h, Math.min(s * 1.9 + 0.05, 0.85), 0.74); };
+const contrast = (a, b) => { const la = luminance(a), lb = luminance(b); return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05); };
+/** Sobre fondos claros el color elegido se oscurece/intensifica para que textos e iconos se lean: hasta contraste 4,5:1 sobre `floor` (menta y limón, muy claros, no bastaban con 0,74). */
+const deepen = (c, floor) => {
+  const [h, s] = rgbToHsv(hex(c)), sat = Math.min(s * 1.9 + 0.05, 0.85);
+  let v = 0.74, out = hsvToHex(h, sat, v);
+  while (v > 0.3 && contrast(out, floor) < 4.5) { v -= 0.02; out = hsvToHex(h, sat, v); }
+  return out;
+};
 
 export const theme = {
   accentBase: localStorage.getItem('ev.accent') || ACCENTS[0][1],
   bg: localStorage.getItem('ev.bg') || BACKGROUNDS[0][1],
   get isLight() { return luminance(this.bg) > 0.5; },
-  get accent() { return this.isLight ? deepen(this.accentBase) : this.accentBase; },
+  get accent() { return this.isLight ? deepen(this.accentBase, lerp(this.bg, '#000000', 0.05)) : this.accentBase; },
 };
 
 export function applyTheme() {
@@ -60,7 +66,7 @@ export function applyTheme() {
   root.setProperty('--surface2', light ? lerp(bg, '#000000', 0.05) : lerp(bg, '#ffffff', 0.07));
   root.setProperty('--outline', light ? lerp(bg, '#000000', 0.13) : lerp(bg, '#ffffff', 0.14));
   root.setProperty('--on-surface', light ? '#1C1B22' : '#E8E8EC');
-  root.setProperty('--on-dim', light ? '#6A6872' : '#9A9CA6');
+  root.setProperty('--on-dim', light ? '#5E5C67' : '#9A9CA6');
   root.setProperty('--editor-bg', lerp(bg, '#000000', light ? 0.10 : 0.35));
   root.setProperty('--accent-soft', accent + '2e');
   root.setProperty('--accent-sel', accent + '66');

@@ -11,8 +11,8 @@ android {
         applicationId = "com.evability.notes"
         minSdk = 26
         targetSdk = 35
-        versionCode = 80
-        versionName = "1.14.10"
+        versionCode = 81
+        versionName = "1.14.11"
     }
 
     buildTypes {
