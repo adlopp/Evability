@@ -1063,9 +1063,9 @@ private fun PageItem(state: EditorState, index: Int, pageWidth: Dp, onTextTap: (
                                     try { state.doc.selectText(index, a.x, a.y, end.x, end.y) } catch (e: Exception) { null }
                                 }
                                 if (r != null) state.textSel = r
-                                else if (isFirst) {
-                                    val msg = if (textSelectionSupported()) "No hay texto seleccionable aquí (¿es un documento escaneado?)" else "Seleccionar texto necesita Android 15 o superior"
-                                    Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+                                else if (isFirst && !textSelectionSupported()) {
+                                    // Sin texto bajo el dedo no se avisa de nada: al hacer scroll, una pulsación larga sin querer sacaba el aviso todo el rato.
+                                    Toast.makeText(ctx, "Seleccionar texto necesita Android 15 o superior", Toast.LENGTH_SHORT).show()
                                 }
                                 isFirst = false
                                 target = pending
