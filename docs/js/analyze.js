@@ -28,7 +28,7 @@ export function openAnalyze({ docs, onCreated, onOpenSettings }) {
           h('button', { class: 'btn', onclick: () => { m.close(); onOpenSettings(); } }, 'Cómo conseguirla (Ajustes)')]);
 
   const m = modal({
-    title: h('span', {}, 'Analizar con IA ', h('small', { class: 'dim' }, '(en construcción)')),
+    title: 'Analizar con IA',
     content, actions: [{ label: 'Cerrar' }],
   });
 

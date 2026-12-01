@@ -215,6 +215,145 @@ object Gemini {
         }
     }
 
+    // ───────── Chat con un documento ─────────
+
+    /** Un mensaje del chat: `fromUser` distingue lo que escribe la persona de lo que responde Gemini. */
+    class ChatMsg(val fromUser: Boolean, val text: String, val sources: List<Pair<String, String>> = emptyList())
+
+    /**
+     * Conversación sobre un PDF. El documento se prepara UNA sola vez (en línea o subido a Google) y se reutiliza en cada pregunta,
+     * así las siguientes respuestas no esperan a que se vuelva a subir.
+     */
+    class ChatSession(private val apiKey: String, private val pdf: File, private val name: String) {
+        private var filePart: JSONObject? = null
+
+        private fun part(onProgress: (String, Float?) -> Unit): JSONObject = filePart ?: run {
+            if (pdf.length() > MAX_PDF_BYTES) throw GeminiException("El PDF es demasiado grande para preguntarle (máximo 50 MB).")
+            val p = if (pdf.length() <= INLINE_MAX) {
+                val data = Base64.encodeToString(pdf.readBytes(), Base64.NO_WRAP)
+                JSONObject().put("inlineData", JSONObject().put("mimeType", "application/pdf").put("data", data))
+            } else {
+                uploadFile(apiKey, pdf, name, onProgress)
+            }
+            filePart = p
+            p
+        }
+
+        /**
+         * Responde a la última pregunta de `history` (que debe acabar con un mensaje de la persona). `onText` recibe la respuesta
+         * entera hasta ese momento, cada vez que llega un trozo. `search`: deja que Gemini busque en internet.
+         */
+        fun ask(history: List<ChatMsg>, search: Boolean, onProgress: (String, Float?) -> Unit, onText: (String) -> Unit): ChatMsg {
+            val filePart = part(onProgress)
+            val contents = JSONArray()
+            history.forEachIndexed { i, m ->
+                val parts = JSONArray()
+                if (i == 0) parts.put(filePart) // el documento va con la primera pregunta y queda en el contexto de la conversación
+                parts.put(JSONObject().put("text", m.text))
+                contents.put(JSONObject().put("role", if (m.fromUser) "user" else "model").put("parts", parts))
+            }
+            val body = JSONObject().apply {
+                put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", chatPrompt(name, search)))))
+                put("contents", contents)
+                if (search) put("tools", JSONArray().put(JSONObject().put("googleSearch", JSONObject())))
+                put("generationConfig", JSONObject().put("temperature", 0.4))
+            }.toString()
+
+            val waits = longArrayOf(4_000, 12_000)
+            var last: GeminiException? = null
+            val models = if (search) listOf("gemini-2.5-flash", "gemini-2.5-flash-lite") else listOf("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.5-flash-lite")
+            for ((m, model) in models.withIndex()) {
+                if (m > 0) onProgress("Probando con otro modelo…", null)
+                var attempt = 0
+                while (true) {
+                    try {
+                        onProgress(if (search) "Pensando y buscando en internet…" else "Pensando…", null)
+                        return streamChat(apiKey, model, body, onText)
+                    } catch (e: GeminiException) {
+                        if (e.retryable && attempt < waits.size) {
+                            onProgress("Gemini está saturado; reintentando…", null)
+                            Thread.sleep(waits[attempt++])
+                            continue
+                        }
+                        if (!e.fallback) throw e
+                        last = e
+                        break
+                    }
+                }
+            }
+            throw last ?: GeminiException("No se pudo obtener la respuesta.")
+        }
+    }
+
+    private fun streamChat(apiKey: String, model: String, body: String, onText: (String) -> Unit): ChatMsg {
+        val conn = URL("$BASE/v1beta/models/$model:streamGenerateContent?alt=sse").openConnection() as HttpURLConnection
+        try {
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 20_000
+            conn.readTimeout = 300_000
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.setRequestProperty("x-goog-api-key", apiKey)
+            conn.outputStream.use { it.write(body.toByteArray()) }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                val raw = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
+                throw GeminiException(errorMessage(code, raw), retryable = code == 500 || code == 503, fallback = code in listOf(404, 429, 500, 503))
+            }
+            val text = StringBuilder()
+            val sources = LinkedHashMap<String, String>()
+            var blocked = ""
+            conn.inputStream.bufferedReader().forEachLine { line ->
+                if (!line.startsWith("data:")) return@forEachLine
+                val chunk = JSONObject(line.removePrefix("data:").trim())
+                chunk.optJSONObject("error")?.let {
+                    val c = it.optInt("code", 500)
+                    throw GeminiException(errorMessage(c, chunk.toString()), retryable = c == 500 || c == 503, fallback = c in listOf(404, 429, 500, 503))
+                }
+                chunk.optJSONObject("promptFeedback")?.optString("blockReason")?.takeIf { it.isNotBlank() }?.let { blocked = it }
+                val cand = chunk.optJSONArray("candidates")?.optJSONObject(0) ?: return@forEachLine
+                val parts = cand.optJSONObject("content")?.optJSONArray("parts")
+                if (parts != null) for (i in 0 until parts.length()) {
+                    val part = parts.getJSONObject(i)
+                    if (!part.optBoolean("thought", false)) text.append(part.optString("text"))
+                }
+                if (text.isNotEmpty()) onText(text.toString())
+                val chunks = cand.optJSONObject("groundingMetadata")?.optJSONArray("groundingChunks")
+                if (chunks != null) for (i in 0 until chunks.length()) {
+                    val web = chunks.getJSONObject(i).optJSONObject("web") ?: continue
+                    val uri = web.optString("uri")
+                    if (uri.isNotBlank()) sources.putIfAbsent(uri, web.optString("title").ifBlank { uri })
+                }
+            }
+            val result = text.toString().trim()
+            if (result.isEmpty()) {
+                throw GeminiException(if (blocked.isNotEmpty()) "Gemini no devolvió respuesta ($blocked)." else "Gemini devolvió una respuesta vacía. Prueba de nuevo.", retryable = blocked.isEmpty())
+            }
+            return ChatMsg(false, result, sources.map { it.value to it.key })
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun chatPrompt(name: String, search: Boolean): String {
+        val date = SimpleDateFormat("d 'de' MMMM 'de' yyyy", Locale("es", "ES")).format(Date())
+        val web = if (search) {
+            "- Puedes buscar en internet (mejor fuentes oficiales) para comprobar si algo está desactualizado; si no encuentras confirmación de un cambio, no lo des por cierto."
+        } else {
+            "- No tienes acceso a internet en este momento: si te preguntan por algo que pueda haber cambiado, avisa de que no puedes comprobarlo ahora y sugiere activar «Buscar en internet»."
+        }
+        return """
+            Eres un asistente de estudio. Hoy es $date.
+            Conversas en español con una persona sobre el documento adjunto («$name»), que es su material de estudio.
+            - Responde a lo que pregunta, de forma clara y breve; usa listas solo cuando ayuden.
+            - Básate en el documento y, cuando cites algo de él, indica la página si la conoces. No inventes lo que no aparezca.
+            - Si te pide revisar si algo es correcto, di qué está bien, qué está mal y por qué.
+            $web
+            - Si el documento no se puede leer, dilo claramente en vez de adivinar.
+            Formato: Markdown sencillo (listas con -, negritas con **).
+        """.trimIndent()
+    }
+
     private fun errorMessage(code: Int, raw: String): String {
         val detail = try {
             JSONObject(raw).getJSONObject("error").getString("message")

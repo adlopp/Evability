@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Summarize
@@ -67,7 +68,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private fun openUrl(ctx: android.content.Context, url: String) {
+internal fun openUrl(ctx: android.content.Context, url: String) {
     try {
         ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     } catch (e: Exception) {
@@ -112,6 +113,7 @@ fun GeminiKeySection() {
 
 private sealed interface Phase {
     data object Pick : Phase
+    data object Chat : Phase
     data class Running(val mode: Gemini.Mode) : Phase
     data class Failed(val message: String) : Phase
 }
@@ -170,7 +172,8 @@ fun AnalyzeFlow(docs: List<DocInfo>, store: Store, onOpenSettings: () -> Unit, o
     }
 
     when (val p = phase) {
-        Phase.Pick -> PickDialog(docs, picked, { picked = it }, ::start, onOpenSettings, onDismiss)
+        Phase.Pick -> PickDialog(docs, picked, { picked = it }, { phase = Phase.Chat }, ::start, onOpenSettings, onDismiss)
+        Phase.Chat -> picked?.let { DocChatScreen(it, store) { phase = Phase.Pick } } ?: run { phase = Phase.Pick }
         is Phase.Running -> AlertDialog(
             onDismissRequest = {},
             title = { Text(if (p.mode == Gemini.Mode.RESEARCH) "Investigando…" else "Resumiendo…") },
@@ -214,6 +217,7 @@ private fun PickDialog(
     docs: List<DocInfo>,
     picked: DocInfo?,
     onPick: (DocInfo) -> Unit,
+    onChat: () -> Unit,
     onStart: (Gemini.Mode) -> Unit,
     onOpenSettings: () -> Unit,
     onDismiss: () -> Unit,
@@ -221,12 +225,7 @@ private fun PickDialog(
     val hasKey = Prefs.geminiKey.isNotBlank()
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = {
-            Text(buildAnnotatedString {
-                append("Analizar con IA ")
-                withStyle(SpanStyle(fontSize = 13.sp, color = OnSurfaceDim, fontWeight = FontWeight.Normal)) { append("(en construcción)") }
-            })
-        },
+        title = { Text("Analizar con IA") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.verticalScroll(rememberScrollState())) {
                 if (docs.isEmpty()) {
@@ -254,9 +253,25 @@ private fun PickDialog(
                     Button(onClick = onOpenSettings, shape = RoundedCornerShape(14.dp)) { Text("Cómo conseguirla (Ajustes)") }
                 } else {
                     Button(
+                        onClick = onChat,
+                        enabled = picked != null,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(16.dp),
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null)
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("Iniciar chat", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                            Text("Pregúntale lo que quieras sobre el documento", fontSize = 12.sp)
+                        }
+                    }
+                    Text("O genera un resumen en PDF", color = OnSurfaceDim, fontSize = 13.sp)
+                    OutlinedButton(
                         onClick = { onStart(Gemini.Mode.SUMMARY) },
                         enabled = picked != null,
                         shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.5.dp, Accent),
                         modifier = Modifier.fillMaxWidth(),
                         contentPadding = PaddingValues(16.dp),
                     ) {
