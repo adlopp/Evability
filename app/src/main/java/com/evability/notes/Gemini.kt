@@ -17,8 +17,46 @@ object Gemini {
      * Los Gemini 2.5 son los que incluyen búsqueda de Google gratis (unas 500 al día); los 3.x no.
      */
     private fun models(mode: Mode) = when (mode) {
-        Mode.RESEARCH -> listOf("gemini-2.5-flash", "gemini-2.5-flash-lite")
+        Mode.RESEARCH -> SEARCH_MODELS
         Mode.SUMMARY -> listOf("gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-3.5-flash-lite")
+    }
+
+    /** Modelos que pueden buscar en internet, por orden de preferencia (si Google retira alguno, se pasa al siguiente). */
+    private val SEARCH_MODELS = listOf("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.5-flash", "gemini-3.5-flash-lite")
+    private val CHAT_MODELS = listOf("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.5-flash", "gemini-3.5-flash-lite")
+
+    private var availableCache: Set<String>? = null
+
+    /**
+     * Deja solo los modelos que Google ofrece ahora a esta clave (los retirados dan «no disponible»). Si no se puede consultar la lista,
+     * se prueban todos tal cual. Se consulta una vez por sesión de la app.
+     */
+    private fun usable(apiKey: String, wanted: List<String>): List<String> {
+        val have = availableCache ?: try {
+            val c = URL("$BASE/v1beta/models?pageSize=200").openConnection() as HttpURLConnection
+            try {
+                c.setRequestProperty("x-goog-api-key", apiKey)
+                c.connectTimeout = 10_000
+                c.readTimeout = 15_000
+                if (c.responseCode !in 200..299) null else {
+                    val arr = JSONObject(c.inputStream.bufferedReader().use { it.readText() }).optJSONArray("models")
+                    val out = HashSet<String>()
+                    if (arr != null) for (i in 0 until arr.length()) {
+                        val m = arr.getJSONObject(i)
+                        val methods = m.optJSONArray("supportedGenerationMethods")
+                        val ok = methods == null || (0 until methods.length()).any { methods.getString(it) == "generateContent" }
+                        if (ok) out.add(m.optString("name").removePrefix("models/"))
+                    }
+                    out.takeIf { it.isNotEmpty() }
+                }
+            } finally {
+                c.disconnect()
+            }
+        } catch (e: Exception) {
+            null
+        }
+        availableCache = have
+        return if (have == null) wanted else wanted.filter { it in have }.ifEmpty { wanted }
     }
 
     const val KEY_URL = "https://aistudio.google.com/apikey"
@@ -59,7 +97,7 @@ object Gemini {
         // (o no hay cupo) se pasa al siguiente modelo.
         val waits = longArrayOf(5_000, 15_000)
         var last: GeminiException? = null
-        for ((m, model) in models(mode).withIndex()) {
+        for ((m, model) in usable(apiKey, models(mode)).withIndex()) {
             if (m > 0) onProgress("Probando con otro modelo…", null)
             var attempt = 0
             while (true) {
@@ -261,7 +299,7 @@ object Gemini {
 
             val waits = longArrayOf(4_000, 12_000)
             var last: GeminiException? = null
-            val models = if (search) listOf("gemini-2.5-flash", "gemini-2.5-flash-lite") else listOf("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.5-flash-lite")
+            val models = usable(apiKey, if (search) SEARCH_MODELS else CHAT_MODELS)
             for ((m, model) in models.withIndex()) {
                 if (m > 0) onProgress("Probando con otro modelo…", null)
                 var attempt = 0
@@ -365,7 +403,7 @@ object Gemini {
             code == 401 || code == 403 -> "Gemini rechazó la clave. Revísala en Ajustes."
             code == 429 -> "Límite de Gemini alcanzado. Espera un rato (o hasta mañana) y vuelve a intentarlo." + if (detail.isNotBlank()) " Detalle de Google: ${detail.take(500)}" else ""
             code == 503 -> "Gemini sigue saturado tras varios intentos. Inténtalo de nuevo en unos minutos."
-            code == 404 -> "El modelo de Gemini ya no está disponible. Hay que actualizar la app."
+            code == 404 -> "Ningún modelo de Gemini está disponible ahora mismo para tu clave. Inténtalo más tarde o actualiza la app." + if (detail.isNotBlank()) " Detalle de Google: ${detail.take(300)}" else ""
             else -> "Error de Gemini ($code)" + if (detail.isNotBlank()) ": $detail" else ""
         }
     }

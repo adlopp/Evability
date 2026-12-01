@@ -132,8 +132,8 @@ fun DocChatScreen(doc: DocInfo, store: Store, onDismiss: () -> Unit) {
         if (count > 0) listState.scrollToItem(count - 1)
     }
 
-    Dialog(onDismissRequest = { job?.cancel(); onDismiss() }, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
-        Column(Modifier.fillMaxSize().background(Bg).statusBarsPadding().navigationBarsPadding().imePadding()) {
+    Dialog(onDismissRequest = { job?.cancel(); onDismiss() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Column(Modifier.fillMaxSize().background(Bg).statusBarsPadding().navigationBarsPadding().imePadding().padding(bottom = 20.dp)) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = { job?.cancel(); onDismiss() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Cerrar el chat", tint = OnSurface) }
                 Column(Modifier.weight(1f)) {
@@ -152,7 +152,7 @@ fun DocChatScreen(doc: DocInfo, store: Store, onDismiss: () -> Unit) {
                             Text("Pregúntame lo que quieras sobre «${doc.name}»: si algo está bien, qué significa un apartado, si hay algo desactualizado…", color = OnSurfaceDim, fontSize = 15.sp)
                             Suggestions.forEach { s ->
                                 Surface(
-                                    onClick = { search = s.search; send(s.question, s.search) },
+                                    onClick = { if (s.search) search = true; send(s.question, s.search || search) },
                                     shape = RoundedCornerShape(14.dp), color = Surface1, border = BorderStroke(1.dp, Outline), modifier = Modifier.fillMaxWidth(),
                                 ) { Text(s.label, Modifier.padding(horizontal = 14.dp, vertical = 12.dp), color = OnSurface, fontSize = 15.sp) }
                             }
