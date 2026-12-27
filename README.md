@@ -58,6 +58,10 @@ Para montarla en otro proyecto de Firebase:
 1. Authentication → Método de acceso → activar **Correo electrónico/contraseña**.
 2. Firestore Database → crear en modo producción → pestaña **Reglas** → pegar [`firestore.rules`](firestore.rules) → Publicar.
 3. Poner el ID del proyecto y la clave de API web en `Social.kt` y `docs/js/social.js`.
+4. Nombrar al administrador: crea tu cuenta en la app y, en Firestore Database → **Datos**, añade a mano el documento `approved/{tu UID}` con el campo `admin` = `true` (booleano). El UID está en Authentication → Usuarios.
+
+**El acceso es privado.** Cualquiera puede crear una cuenta, pero no entra en Amigos (ni puede leer nada de los demás) hasta que el administrador la aprueba
+en Amigos → **Solicitudes y miembros**. El resto de la app funciona sin aprobación. Lo hacen cumplir las reglas de Firestore, no la app.
 
 Se entra con correo y contraseña (el correo permite recuperar la contraseña y solo lo ve Firebase Auth) y cada persona elige un nombre de usuario público. Los datos guardados en la nube son el nombre,
 una foto de 96×96 y la última conexión; los documentos nunca se suben. Los corazones solo llegan con la app abierta.

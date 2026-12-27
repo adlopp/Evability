@@ -63,6 +63,20 @@ object Social {
     var session by mutableStateOf<Session?>(null)
         private set
 
+    /** Acceso a Amigos: la cuenta existe, pero no se entra hasta que el administrador la aprueba. */
+    enum class Access { CHECKING, APPROVED, PENDING, REJECTED }
+
+    /** Lo último que se supo del acceso (se guarda con la sesión, así también vale sin conexión). Quien manda son las reglas de Firestore. */
+    var access by mutableStateOf(Access.CHECKING)
+        private set
+    var admin by mutableStateOf(false)
+        private set
+    val approved get() = session != null && access == Access.APPROVED
+
+    /** Solicitudes de acceso que esperan al administrador (encienden el punto de la cabecera). */
+    var accessRequests by mutableIntStateOf(0)
+        private set
+
     /** Corazones que se están viendo ahora mismo en pantalla. */
     val hearts = mutableStateListOf<Heart>()
 
@@ -72,15 +86,19 @@ object Social {
     fun load() {
         session = runCatching {
             val j = JSONObject(Prefs.socialSession)
+            access = runCatching { Access.valueOf(j.optString("access")) }.getOrDefault(Access.CHECKING)
+            admin = j.optBoolean("admin", false)
             Session(j.getString("uid"), j.getString("username"), j.getString("idToken"), j.getString("refreshToken"), j.getLong("expiresAt"))
         }.getOrNull()
     }
 
     private fun save(s: Session?) {
+        if (s?.uid != session?.uid) { access = Access.CHECKING; admin = false; accessRequests = 0 }
         session = s
         Prefs.socialSession = if (s == null) "" else JSONObject()
             .put("uid", s.uid).put("username", s.username).put("idToken", s.idToken)
-            .put("refreshToken", s.refreshToken).put("expiresAt", s.expiresAt).toString()
+            .put("refreshToken", s.refreshToken).put("expiresAt", s.expiresAt)
+            .put("access", access.name).put("admin", admin).toString()
     }
 
     /** Solo minúsculas, números y guion bajo (3 a 16). */
@@ -190,13 +208,88 @@ object Social {
     private fun filter(field: String, op: String, value: JSONObject) =
         JSONObject().put("fieldFilter", JSONObject().put("field", JSONObject().put("fieldPath", field)).put("op", op).put("value", value))
 
-    private fun query(collection: String, where: JSONObject, limit: Int = 50): List<JSONObject> {
+    private fun query(collection: String, where: JSONObject?, limit: Int = 50): List<JSONObject> {
         val q = JSONObject().put("from", JSONArray().put(JSONObject().put("collectionId", collection))).put("where", where).put("limit", limit)
         val arr = JSONArray(postText("$DOCS:runQuery", JSONObject().put("structuredQuery", q).toString(), token = live().idToken))
         return (0 until arr.length()).mapNotNull { arr.getJSONObject(it).optJSONObject("document") }
     }
 
     private fun profile(uid: String, d: JSONObject?) = Profile(uid, d?.text("username").orEmpty().ifEmpty { "?" }, d?.text("photo").orEmpty())
+
+    // ───────── acceso ─────────
+    // Amigos es privado: al crear la cuenta se manda una solicitud (pending/{uid}) y hasta que el administrador la aprueba (approved/{uid})
+    // no se entra. Quien manda de verdad son las reglas de Firestore; esto solo decide qué pantalla enseñar.
+
+    class AccessRow(val profile: Profile, val rejected: Boolean)
+    class AccessLists(val requests: List<AccessRow>, val members: List<Profile>)
+
+    private fun denied(e: SocialError) = e.message?.startsWith("Sin permiso") == true
+
+    private fun setAccess(uid: String, a: Access, isAdmin: Boolean = false) {
+        val s = session ?: return
+        if (s.uid != uid || (access == a && admin == isAdmin)) return
+        access = a
+        admin = isAdmin
+        save(s)
+    }
+
+    /** Pregunta si la cuenta está aprobada y, si nunca lo ha pedido, manda la solicitud. */
+    suspend fun checkAccess() = withContext(Dispatchers.IO) {
+        val me = live().uid
+        val mine = try {
+            getAll("approved", listOf(me))[me]
+        } catch (e: SocialError) {
+            if (!denied(e)) throw e
+            setAccess(me, Access.APPROVED) // las reglas con control de acceso aún no están publicadas
+            return@withContext
+        }
+        if (mine != null) {
+            setAccess(me, Access.APPROVED, mine.bool("admin"))
+            return@withContext
+        }
+        val req = getAll("pending", listOf(me))[me]
+        if (req != null) {
+            setAccess(me, if (req.text("status") == "rejected") Access.REJECTED else Access.PENDING)
+            return@withContext
+        }
+        val name = profile(me, getAll("users", listOf(me))[me]).username // el de la nube: puede haberse cambiado en otro dispositivo
+        try {
+            commit(write("pending/$me", JSONObject().put("username", str(name)).put("status", str("pending")), serverTime = "at", mustNotExist = true))
+        } catch (e: SocialError) {
+            // la acaba de mandar o de aprobar otro dispositivo: se verá en la próxima consulta
+            if (!denied(e) && e.message != "Ya existe") throw e
+        }
+        setAccess(me, Access.PENDING)
+    }
+
+    /** Solo administrador: solicitudes y cuentas aprobadas, con su nombre actual. */
+    suspend fun accessLists(): AccessLists = withContext(Dispatchers.IO) {
+        val reqs = query("pending", null, 200)
+        val oks = query("approved", null, 200)
+        val names = getAll("users", (reqs + oks).map { idOf(it.getString("name")) }.distinct())
+        fun who(d: JSONObject): Profile {
+            val u = idOf(d.getString("name"))
+            return names[u]?.let { profile(u, it) } ?: Profile(u, d.text("username").ifEmpty { "?" }, "")
+        }
+        val requests = reqs.map { AccessRow(who(it), it.text("status") == "rejected") }.sortedWith(compareBy({ it.rejected }, { it.profile.username }))
+        accessRequests = requests.count { !it.rejected }
+        AccessLists(requests, oks.map { who(it) }.filter { it.uid != session?.uid }.sortedBy { it.username })
+    }
+
+    private fun rejectedWrite(p: Profile) =
+        write("pending/${p.uid}", JSONObject().put("username", str(p.username)).put("status", str("rejected")), serverTime = "at")
+
+    suspend fun approveAccess(p: Profile) = withContext(Dispatchers.IO) {
+        commit(write("approved/${p.uid}", JSONObject().put("username", str(p.username)), serverTime = "at"), delete("pending/${p.uid}"))
+    }
+
+    suspend fun rejectAccess(p: Profile) = withContext(Dispatchers.IO) { commit(rejectedWrite(p)) }
+
+    suspend fun revokeAccess(p: Profile) = withContext(Dispatchers.IO) { commit(delete("approved/${p.uid}"), rejectedWrite(p)) }
+
+    suspend fun checkAccessRequests() = withContext(Dispatchers.IO) {
+        accessRequests = if (admin) query("pending", filter("status", "EQUAL", str("pending"))).size else 0
+    }
 
     // ───────── cuenta ─────────
 
@@ -312,7 +405,10 @@ object Social {
             ),
         )
         val me = live().uid
-        query("users", where, 10).map { profile(idOf(it.getString("name")), it) }.filter { it.uid != me }
+        val found = query("users", where, 10).map { profile(idOf(it.getString("name")), it) }.filter { it.uid != me }
+        // quien todavía no está aprobado no sale en la búsqueda
+        val ok = try { getAll("approved", found.map { it.uid }) } catch (e: SocialError) { null }
+        if (ok == null) found else found.filter { it.uid in ok }
     }
 
     /** Amigos (con presencia y último toque mío), solicitudes recibidas y enviadas. */

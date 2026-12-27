@@ -32,7 +32,7 @@ class ShareCheckService : JobService() {
             try {
                 Prefs.init(ctx)
                 Social.load()
-                if (Social.session != null && !AppVisibility.foreground) {
+                if (Social.approved && !AppVisibility.foreground) {
                     val store = Store(ctx)
                     Social.checkShares { name, from, bytes ->
                         val replaced = store.receive(name, from, bytes).second

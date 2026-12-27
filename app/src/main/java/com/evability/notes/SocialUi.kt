@@ -141,6 +141,29 @@ fun SocialHost() {
 
     LaunchedEffect(s?.uid, foreground) {
         if (s == null || !foreground) return@LaunchedEffect
+        // acceso: al abrir la app siempre se comprueba; mientras no esté aprobada la cuenta se vuelve a mirar cada minuto
+        launch {
+            while (true) {
+                try { Social.checkAccess() } catch (e: CancellationException) { throw e } catch (e: Exception) { /* sin red: vale lo último que se supo */ }
+                if (Social.approved) break
+                delay(60_000)
+            }
+        }
+        // el tiempo de estudio es de cada cuenta: no depende del acceso a Amigos
+        launch {
+            while (true) {
+                try { Social.syncStudy(appCtx) } catch (e: CancellationException) { throw e } catch (e: Exception) { /* se reintenta */ }
+                delay(60_000)
+            }
+        }
+    }
+
+    LaunchedEffect(s?.uid, foreground, Social.approved) {
+        if (s == null || !foreground || !Social.approved) return@LaunchedEffect
+        runCatching {
+            ShareJob.schedule(appCtx)
+            if (Prefs.quickAlerts) FriendsWatch.start(appCtx)
+        }
         launch {
             while (true) {
                 try { Social.heartbeat(Pomodoro.studying || SimpleCounter.counting) } catch (e: CancellationException) { throw e } catch (e: Exception) { /* sin red: se reintenta */ }
@@ -152,7 +175,7 @@ fun SocialHost() {
                 try { Social.checkPokes() } catch (e: CancellationException) { throw e } catch (e: Exception) { /* sin red */ }
                 try { Social.checkShares() } catch (e: CancellationException) { throw e } catch (e: Exception) { /* se reintenta */ }
                 try { Social.checkChats() } catch (e: CancellationException) { throw e } catch (e: Exception) { /* se reintenta */ }
-                try { Social.syncStudy(appCtx) } catch (e: CancellationException) { throw e } catch (e: Exception) { /* se reintenta */ }
+                try { Social.checkAccessRequests() } catch (e: CancellationException) { throw e } catch (e: Exception) { /* se reintenta */ }
                 delay(60_000)
             }
         }
@@ -395,8 +418,119 @@ private fun SocialContent(onClose: () -> Unit) {
             IconButton(onClick = onClose) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Volver", tint = OnSurface) }
             Text("Amigos", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = OnSurface)
         }
-        if (Social.session == null) LoginForm() else FriendsPanel()
+        when {
+            Social.session == null -> LoginForm()
+            Social.approved -> FriendsPanel()
+            else -> WaitingAccess()
+        }
     }
+}
+
+/** La cuenta existe pero el administrador todavía no la ha aprobado (o la ha rechazado). */
+@Composable
+private fun WaitingAccess() {
+    val ctx = LocalContext.current
+    var error by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) {
+        while (true) {
+            if (AppVisibility.foreground) {
+                try { Social.checkAccess(); error = "" } catch (e: CancellationException) { throw e } catch (e: Exception) { error = e.message ?: "Sin conexión a internet" }
+            }
+            delay(15_000)
+        }
+    }
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 28.dp),
+        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center,
+    ) {
+        Text(Social.session?.username.orEmpty(), fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = OnSurface)
+        Spacer(Modifier.height(10.dp))
+        Text(
+            when (Social.access) {
+                Social.Access.REJECTED -> "No se ha aprobado el acceso de esta cuenta a Amigos."
+                Social.Access.PENDING -> "Solicitud enviada. El administrador tiene que aprobar tu cuenta; esta pantalla se actualizará sola."
+                else -> error.ifEmpty { "Comprobando tu acceso…" }
+            },
+            color = OnSurfaceDim, fontSize = 15.sp, textAlign = TextAlign.Center, modifier = Modifier.widthIn(max = FormWidth),
+        )
+        Spacer(Modifier.height(10.dp))
+        Text(
+            "Mientras tanto puedes usar el resto de la app con normalidad.",
+            color = OnSurfaceDim, fontSize = 13.sp, textAlign = TextAlign.Center, modifier = Modifier.widthIn(max = FormWidth),
+        )
+        Spacer(Modifier.height(14.dp))
+        TextButton(onClick = { Social.signOut(); ShareJob.cancel(ctx); FriendsWatch.stop(ctx) }) { Text("Cerrar sesión") }
+    }
+}
+
+/** Solo administrador: aprobar o rechazar solicitudes y quitar el acceso. */
+@Composable
+private fun AccessDialog(onDismiss: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var lists by remember { mutableStateOf<Social.AccessLists?>(null) }
+    var error by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var revoking by remember { mutableStateOf<Social.Profile?>(null) }
+
+    suspend fun load() {
+        try { lists = Social.accessLists() } catch (e: CancellationException) { throw e } catch (e: Exception) { error = e.message ?: "Sin conexión" }
+    }
+    fun act(block: suspend () -> Unit) {
+        scope.launch {
+            busy = true
+            error = ""
+            try { block() } catch (e: CancellationException) { throw e } catch (e: Exception) { error = e.message ?: "No se pudo completar" }
+            load()
+            busy = false
+        }
+    }
+    LaunchedEffect(Unit) { load() }
+
+    revoking?.let { p ->
+        AlertDialog(
+            onDismissRequest = { revoking = null },
+            title = { Text("Quitar acceso") },
+            text = { Text("¿Quitar a ${p.username} el acceso a Amigos?") },
+            confirmButton = { TextButton(onClick = { revoking = null; act { Social.revokeAccess(p) } }) { Text("Quitar") } },
+            dismissButton = { TextButton(onClick = { revoking = null }) { Text("Cancelar") } },
+        )
+        return
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Solicitudes y miembros") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                if (error.isNotEmpty()) Text(error, color = Color(0xFFFF6B6B), fontSize = 14.sp)
+                val l = lists
+                if (l == null) {
+                    if (error.isEmpty()) Text("Cargando…", color = OnSurfaceDim)
+                    return@Column
+                }
+                Text("Solicitudes", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = OnSurface)
+                if (l.requests.isEmpty()) Text("No hay solicitudes.", color = OnSurfaceDim, fontSize = 14.sp, modifier = Modifier.padding(top = 4.dp))
+                l.requests.forEach { r ->
+                    Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+                        Text(r.profile.username + if (r.rejected) " · rechazada" else "", fontSize = 16.sp, color = OnSurface)
+                        Row {
+                            TextButton(enabled = !busy, onClick = { act { Social.approveAccess(r.profile) } }) { Text("Aprobar") }
+                            if (!r.rejected) TextButton(enabled = !busy, onClick = { act { Social.rejectAccess(r.profile) } }) { Text("Rechazar", color = OnSurfaceDim) }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(18.dp))
+                Text("Miembros", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = OnSurface)
+                if (l.members.isEmpty()) Text("Aún no has aprobado a nadie.", color = OnSurfaceDim, fontSize = 14.sp, modifier = Modifier.padding(top = 4.dp))
+                l.members.forEach { m ->
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(m.username, fontSize = 16.sp, color = OnSurface, modifier = Modifier.weight(1f))
+                        TextButton(enabled = !busy, onClick = { revoking = m }) { Text("Quitar acceso", color = Color(0xFFFF6B6B)) }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Cerrar") } },
+    )
 }
 
 @Composable
@@ -417,6 +551,11 @@ private fun LoginForm() {
         Text(
             "Añade amigos, mira quién está en la app y mándales un ❤ cada 15 minutos.",
             color = OnSurfaceDim, fontSize = 14.sp, textAlign = TextAlign.Center, modifier = Modifier.widthIn(max = FormWidth),
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "El acceso es privado: al crear la cuenta se envía una solicitud y el administrador tiene que aprobarla.",
+            color = OnSurfaceDim, fontSize = 12.sp, textAlign = TextAlign.Center, modifier = Modifier.widthIn(max = FormWidth),
         )
         Spacer(Modifier.height(20.dp))
         OutlinedTextField(
@@ -451,8 +590,6 @@ private fun LoginForm() {
                     busy = true
                     try {
                         if (creating) Social.signUp(email, user, pass) else Social.signIn(email, pass)
-                        ShareJob.schedule(ctx)
-                        if (Prefs.quickAlerts) FriendsWatch.start(ctx)
                     } catch (e: Exception) {
                         error = e.message ?: "No se pudo completar"
                     }
@@ -491,7 +628,7 @@ private fun LoginForm() {
 private fun FriendsPanel() {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    val me = Social.session!!
+    val me = Social.session ?: return
     var overview by remember { mutableStateOf<Social.Overview?>(null) }
     var myPhoto by remember { mutableStateOf("") }
     var query by remember { mutableStateOf("") }
@@ -516,6 +653,10 @@ private fun FriendsPanel() {
 
     LaunchedEffect(refresh) {
         try { overview = Social.overview() } catch (e: CancellationException) { throw e } catch (e: Exception) { toast(e.message ?: "Sin conexión") }
+    }
+    // por si te han quitado el acceso desde la última vez
+    LaunchedEffect(Unit) {
+        try { Social.checkAccess() } catch (e: CancellationException) { throw e } catch (e: Exception) { }
     }
     LaunchedEffect(Unit) {
         try { myPhoto = Social.myProfile().photo } catch (e: CancellationException) { throw e } catch (e: Exception) { }
@@ -647,6 +788,13 @@ private fun FriendsPanel() {
         )
         }
 
+        if (Social.admin) {
+            var managing by remember { mutableStateOf(false) }
+            TextButton(onClick = { managing = true }) {
+                Text("Solicitudes y miembros" + if (Social.accessRequests > 0) " (${Social.accessRequests})" else "", color = Accent, fontWeight = FontWeight.SemiBold)
+            }
+            if (managing) AccessDialog { managing = false }
+        }
         Spacer(Modifier.height(10.dp))
         var quick by remember { mutableStateOf(Prefs.quickAlerts) }
         Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -821,7 +969,7 @@ fun SendDialog(doc: DocInfo, store: Store, onDismiss: () -> Unit) {
     val modified = remember { anns.isNotEmpty() || doc.extra > 0 || doc.hidden.isNotEmpty() }
 
     LaunchedEffect(Unit) {
-        if (signedIn) try { friends = Social.overview().friends } catch (e: CancellationException) { throw e } catch (e: Exception) { error = e.message ?: "Sin conexión" }
+        if (Social.approved) try { friends = Social.overview().friends } catch (e: CancellationException) { throw e } catch (e: Exception) { error = e.message ?: "Sin conexión" }
     }
 
     AlertDialog(
@@ -831,6 +979,7 @@ fun SendDialog(doc: DocInfo, store: Store, onDismiss: () -> Unit) {
             Column {
                 when {
                     !signedIn -> Text("Entra primero en Amigos (el botón de las personas de la cabecera) para poder enviar documentos.", color = OnSurfaceDim)
+                    !Social.approved -> Text("Tu cuenta todavía no tiene acceso a Amigos. Abre Amigos para ver el estado de tu solicitud.", color = OnSurfaceDim)
                     friends == null && error.isEmpty() -> Text("Cargando amigos…", color = OnSurfaceDim)
                     friends.orEmpty().isEmpty() && error.isEmpty() -> Text("Todavía no tienes amigos a quienes enviárselo.", color = OnSurfaceDim)
                     else -> friends.orEmpty().forEach { f ->

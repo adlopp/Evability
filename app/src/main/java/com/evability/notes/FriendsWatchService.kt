@@ -52,7 +52,7 @@ class FriendsWatchService : Service() {
                     SimpleCounter.load()
                     val store = Store(ctx)
                     while (isActive) {
-                        if (Social.session == null || !Prefs.quickAlerts) {
+                        if (!Social.approved || !Prefs.quickAlerts) {
                             stopSelf()
                             break
                         }

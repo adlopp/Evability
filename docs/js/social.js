@@ -98,6 +98,55 @@ async function query(collection, where, limit = 50) {
 }
 const profile = (uid, d) => ({ uid, username: text(d, 'username') || '?', photo: text(d, 'photo') });
 
+// ───────── acceso ─────────
+// Amigos es privado: al crear la cuenta se manda una solicitud (pending/{uid}) y hasta que el administrador la aprueba (approved/{uid})
+// no se entra. Quien manda de verdad son las reglas de Firestore; esto solo decide qué pantalla enseñar.
+
+/** ¿Está aprobada la cuenta? (lo último que se supo, así también vale sin conexión) */
+const hasAccess = () => session?.access === 'approved';
+const isAdmin = () => hasAccess() && session.admin === true;
+/** Solicitudes de acceso que esperan al administrador (encienden el punto de la cabecera). */
+let accessRequests = 0;
+const denied = (e) => (e.message || '').startsWith('Sin permiso');
+
+/** Pregunta si la cuenta está aprobada y, si nunca lo ha pedido, manda la solicitud. Devuelve 'approved', 'pending' o 'rejected'. */
+async function checkAccess() {
+  const me = (await live()).uid;
+  const done = (access, admin = false) => {
+    if (session?.uid === me && (session.access !== access || !!session.admin !== admin)) saveSession({ ...session, access, admin });
+    return access;
+  };
+  let mine;
+  try { mine = (await getAll('approved', [me]))[me]; }
+  catch (e) { if (denied(e)) return done('approved'); throw e; } // las reglas con control de acceso aún no están publicadas
+  if (mine) return done('approved', mine.fields?.admin?.booleanValue === true);
+  const req = (await getAll('pending', [me]))[me];
+  if (req) return done(text(req, 'status') === 'rejected' ? 'rejected' : 'pending');
+  const name = profile(me, (await getAll('users', [me]))[me]).username; // el de la nube: puede haberse cambiado en otro dispositivo
+  try { await commit(write(`pending/${me}`, { username: str(name), status: str('pending') }, { serverTime: 'at', mustNotExist: true })); }
+  catch (e) { if (!denied(e) && e.message !== 'Ya existe') throw e; } // la acaba de mandar o de aprobar otro dispositivo: se verá en la próxima consulta
+  return done('pending');
+}
+
+/** Solo administrador: solicitudes y cuentas aprobadas, con su nombre actual. */
+async function accessLists() {
+  const [reqs, oks] = await Promise.all([query('pending', undefined, 200), query('approved', undefined, 200)]);
+  const names = await getAll('users', [...reqs, ...oks].map((d) => idOf(d.name)));
+  const row = (d) => { const u = idOf(d.name), p = profile(u, names[u]); return { ...p, username: names[u] ? p.username : text(d, 'username') || '?', rejected: text(d, 'status') === 'rejected' }; };
+  const byName = (a, b) => a.username.localeCompare(b.username);
+  const requests = reqs.map(row).sort((a, b) => a.rejected - b.rejected || byName(a, b));
+  accessRequests = requests.filter((r) => !r.rejected).length;
+  paintBadge();
+  return { requests, members: oks.map(row).filter((m) => m.uid !== session?.uid).sort(byName) };
+}
+const approveAccess = (p) => commit(write(`approved/${p.uid}`, { username: str(p.username) }, { serverTime: 'at' }), del(`pending/${p.uid}`));
+const rejectAccess = (p) => commit(write(`pending/${p.uid}`, { username: str(p.username), status: str('rejected') }, { serverTime: 'at' }));
+const revokeAccess = (p) => commit(del(`approved/${p.uid}`), write(`pending/${p.uid}`, { username: str(p.username), status: str('rejected') }, { serverTime: 'at' }));
+async function checkAccessRequests() {
+  accessRequests = isAdmin() ? (await query('pending', filter('status', 'EQUAL', str('pending')))).length : 0;
+  paintBadge();
+}
+
 // ───────── cuenta ─────────
 
 async function enter(endpoint, email, pass, username) {
@@ -144,7 +193,7 @@ export async function resetPassword(rawEmail) {
   catch (e) { throw e.message === 'Usuario o contraseña incorrectos' ? new Error('No hay ninguna cuenta con ese correo') : e; }
 }
 
-export function signOut() { saveSession(null); lastShownPoke = -1; unread.clear(); friendUidsCache = []; pending = 0; setStudyRemote({}); studyPushed.clear(); }
+export function signOut() { saveSession(null); lastShownPoke = -1; unread.clear(); friendUidsCache = []; pending = 0; accessRequests = 0; setStudyRemote({}); studyPushed.clear(); }
 
 /** Cambia tu nombre de usuario: reserva el nuevo, actualiza tu perfil y libera el antiguo. */
 export async function changeUsername(raw) {
@@ -191,7 +240,10 @@ export async function search(raw) {
   if (!q) return [];
   const where = { compositeFilter: { op: 'AND', filters: [filter('username', 'GREATER_THAN_OR_EQUAL', str(q)), filter('username', 'LESS_THAN_OR_EQUAL', str(q + ''))] } };
   const me = (await live()).uid;
-  return (await query('users', where, 10)).map((d) => profile(idOf(d.name), d)).filter((p) => p.uid !== me);
+  const found = (await query('users', where, 10)).map((d) => profile(idOf(d.name), d)).filter((p) => p.uid !== me);
+  // quien todavía no está aprobado no sale en la búsqueda
+  const ok = await getAll('approved', found.map((p) => p.uid)).catch(() => null);
+  return ok ? found.filter((p) => ok[p.uid]) : found;
 }
 
 const groupOf = (d) => ({ id: idOf(d.name), name: text(d, 'name'), desc: text(d, 'desc'), photo: text(d, 'photo'), owner: text(d, 'owner'), members: list(d, 'members'), invited: list(d, 'invited'), lastFrom: text(d, 'lastFrom'), lastAt: time(d, 'lastAt') });
@@ -285,7 +337,7 @@ const unread = new Map();
 let friendUidsCache = [], friendsFetchedAt = 0;
 /** Solicitudes de amistad e invitaciones a grupos que esperan respuesta (también encienden el punto de la cabecera). */
 let pending = 0;
-export const anyUnread = () => pending > 0 || [...unread.values()].some(Boolean);
+export const anyUnread = () => pending > 0 || accessRequests > 0 || [...unread.values()].some(Boolean);
 const paintBadge = () => document.querySelector('.top-row .round[aria-label=Amigos]')?.classList.toggle('badge', anyUnread());
 
 /** Un chat es con un amigo (se identifica por su uid) o con un grupo (clave «g:<id>»). */
@@ -1312,9 +1364,9 @@ async function checkShares() {
  * si tiene cambios (anotaciones, páginas añadidas o eliminadas) `build()` devuelve el documento con ellos; si no, el original.
  */
 export function openSend(doc, source) {
-  const body = h('div', { class: 'stack' }, h('p', { class: 'dim' }, session ? 'Cargando amigos…' : 'Entra primero en Amigos (el botón de las personas de la cabecera) para poder enviar documentos.'));
+  const body = h('div', { class: 'stack' }, h('p', { class: 'dim' }, hasAccess() ? 'Cargando amigos…' : session ? 'Tu cuenta todavía no tiene acceso a Amigos. Abre Amigos para ver el estado de tu solicitud.' : 'Entra primero en Amigos (el botón de las personas de la cabecera) para poder enviar documentos.'));
   const m = modal({ title: `Enviar «${doc.name}»`, content: body, actions: [{ label: 'Cerrar', primary: true }] });
-  if (!session) return;
+  if (!hasAccess()) return;
   const note = h('p', { class: 'dim small' }, source.modified ? 'Se enviará tal cual lo tienes, con tus anotaciones y cambios (máx. 10 MB).' : 'Se enviará el documento tal cual (máx. 10 MB).');
   overview().then(({ friends }) => {
     if (!friends.length) { body.replaceChildren(h('p', { class: 'dim' }, 'Todavía no tienes amigos a quienes enviárselo.'), note); return; }
@@ -1385,13 +1437,19 @@ export function startHost() {
   stopHost();
   if (!session) return;
   const visible = () => document.visibilityState === 'visible' && session;
-  const beat = () => { if (visible()) heartbeat().catch(() => {}); };
-  const poll = () => { if (visible()) { checkPokes().catch(() => {}); checkShares().catch(() => {}); checkChats().catch(() => {}); syncStudy().catch(() => {}); } };
-  beat(); poll();
+  const beat = () => { if (visible() && hasAccess()) heartbeat().catch(() => {}); };
+  const poll = async (first) => {
+    if (!visible()) return;
+    syncStudy().catch(() => {}); // el tiempo de estudio es de cada cuenta: no depende del acceso a Amigos
+    if (first === true || !hasAccess()) { const before = hasAccess(); try { await checkAccess(); } catch { /* sin red: vale lo último que se supo */ } if (!before) beat(); }
+    if (!hasAccess()) return;
+    checkPokes().catch(() => {}); checkShares().catch(() => {}); checkChats().catch(() => {}); checkAccessRequests().catch(() => {});
+  };
+  beat(); poll(true);
   hostTimers = [setInterval(beat, 30000), setInterval(poll, 60000)];
 }
 export function stopHost() { hostTimers.forEach(clearInterval); hostTimers = []; }
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && session && hostTimers.length) { heartbeat().catch(() => {}); checkPokes().catch(() => {}); } });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && hasAccess() && hostTimers.length) { heartbeat().catch(() => {}); checkPokes().catch(() => {}); } });
 
 /** «En línea» o «Desconectado hace 5 min»: el último latido de presencia marca cuándo se fue. */
 function presence(lastSeen, isStudying = false) {
@@ -1530,7 +1588,8 @@ export function openSocial(onClose) {
       go.disabled = true; err.textContent = '';
       try {
         await (creating ? signUp(email.value, user.value, pass.value) : signIn(email.value, pass.value));
-        startHost(); showPanel();
+        try { await checkAccess(); } catch { /* sin red: se vuelve a mirar en la pantalla de espera */ }
+        startHost(); route();
         if (window.Notification?.permission === 'default') Notification.requestPermission(); // para avisar de los documentos que te lleguen
       }
       catch (e) { err.textContent = e.message; go.disabled = false; }
@@ -1540,8 +1599,66 @@ export function openSocial(onClose) {
     body.replaceChildren(
       h('h2', {}, 'Entra en tu perfil'),
       h('p', { class: 'dim' }, 'Añade amigos, mira quién está en la app y mándales un ❤ cada 15 minutos.'),
+      h('p', { class: 'dim small' }, 'El acceso es privado: al crear la cuenta se envía una solicitud y el administrador tiene que aprobarla.'),
       email, user, pass, hint, err, go, forgot, toggle,
       h('p', { class: 'dim small' }, 'Tu correo solo sirve para entrar y recuperar la contraseña: nadie lo ve. En la nube se guardan tu nombre de usuario, tu foto y tu última conexión. Tus documentos NO se suben.'));
+  }
+
+  /** Enseña la pantalla que toca: entrar, esperar a que aprueben la cuenta o la lista de amigos. */
+  function route() {
+    timers.forEach(clearInterval); timers = []; ov = null; results = []; query = '';
+    if (!session) return showLogin();
+    if (!hasAccess()) return showWaiting();
+    showPanel();
+    // por si te han quitado el acceso desde la última vez
+    checkAccess().then((a) => { if (a !== 'approved' && root.isConnected) route(); }).catch(() => {});
+  }
+  const leave = () => { stopHost(); signOut(); route(); };
+
+  function showWaiting() {
+    const msg = h('p', { class: 'dim' });
+    const paint = () => {
+      msg.textContent = session?.access === 'rejected' ? 'No se ha aprobado el acceso de esta cuenta a Amigos.'
+        : session?.access === 'pending' ? 'Solicitud enviada. El administrador tiene que aprobar tu cuenta; esta pantalla se actualizará sola.' : 'Comprobando tu acceso…';
+    };
+    const look = async () => {
+      if (document.hidden || !session) return;
+      try { await checkAccess(); } catch (e) { if (!session?.access) msg.textContent = e.message || 'Sin conexión a internet'; return; }
+      if (!root.isConnected || !session) return;
+      if (hasAccess()) { startHost(); route(); } else paint();
+    };
+    paint();
+    body.classList.add('narrow');
+    body.replaceChildren(h('h2', {}, session.username), msg, h('p', { class: 'dim small' }, 'Mientras tanto puedes usar el resto de la app con normalidad.'),
+      h('button', { class: 'text-btn', style: { alignSelf: 'center' }, onclick: leave }, 'Cerrar sesión'));
+    timers.push(setInterval(look, 15000));
+    look();
+  }
+
+  /** Solo administrador: aprobar o rechazar solicitudes y quitar el acceso. */
+  function openAccess(onDone) {
+    const box = h('div', { class: 'stack' }, h('p', { class: 'dim' }, 'Cargando…'));
+    const row = (p, note, ...actions) => h('div', { class: 'person' }, avatar(p.username, p.photo, 42, null, p.uid),
+      h('div', { class: 'grow' }, h('div', {}, p.username), note ? h('div', { class: 'small dim' }, note) : null), ...actions);
+    const btn = (label, fn, cls = '') => h('button', { class: 'text-btn ' + cls, onclick: async () => {
+      box.querySelectorAll('button').forEach((b) => { b.disabled = true; });
+      try { await fn(); } catch (e) { fail(e); }
+      load();
+    } }, label);
+    async function load() {
+      try {
+        const { requests, members } = await accessLists();
+        box.replaceChildren(h('h3', {}, 'Solicitudes'),
+          ...(requests.length ? requests.map((r) => row(r, r.rejected ? 'Rechazada' : '', r.rejected ? null : btn('Rechazar', () => rejectAccess(r), 'danger'), btn('Aprobar', () => approveAccess(r))))
+            : [h('p', { class: 'dim' }, 'No hay solicitudes.')]),
+          h('h3', {}, 'Miembros'),
+          ...(members.length ? members.map((m) => row(m, '', btn('Quitar acceso', async () => {
+            if (await confirmDialog('Quitar acceso', `¿Quitar a ${m.username} el acceso a Amigos?`, 'Quitar')) await revokeAccess(m);
+          }, 'danger'))) : [h('p', { class: 'dim' }, 'Aún no has aprobado a nadie.')]));
+      } catch (e) { box.replaceChildren(h('p', { class: 'err' }, e.message || 'Sin conexión')); }
+    }
+    modal({ title: 'Solicitudes y miembros', content: box, actions: [{ label: 'Cerrar', primary: true }], onClose: onDone });
+    load();
   }
 
   function showPanel() {
@@ -1616,17 +1733,23 @@ export function openSocial(onClose) {
           h('button', { class: 'icon-btn', 'aria-label': 'Eliminar amigo', onclick: async () => { if (await confirmDialog('Eliminar amigo', `¿Dejar de ser amigo de ${f.profile.username}? Dejaréis de veros en línea y de mandaros corazones.`, 'Eliminar')) act(() => removeFriend(f.profile.uid))(); } }, icon('userMinus')));
       }) : [h('p', { class: 'dim' }, 'Todavía no tienes amigos. Búscalos arriba por su nombre de usuario.')]));
     }
-    async function refresh() { try { ov = await overview(); } catch (e) { if (!ov) fail(e); } paintLists(); paintResults(); }
+    // solo la ve el administrador
+    const accessEl = h('div', {});
+    const paintAccess = () => accessEl.replaceChildren(...(isAdmin() ? [h('button', { class: 'text-btn', onclick: () => openAccess(paintAccess) }, icon('people', 18), ' Solicitudes y miembros' + (accessRequests ? ` (${accessRequests})` : ''))] : []));
+    async function refresh() {
+      if (isAdmin()) checkAccessRequests().then(paintAccess).catch(() => {});
+      try { ov = await overview(); } catch (e) { if (!ov) fail(e); } paintLists(); paintResults();
+    }
 
     body.replaceChildren(
       h('div', { class: 'me-card' },
         h('div', { class: 'me-top' }, myAvatar,
           h('div', { class: 'grow me-name' }, nameEl, h('button', { class: 'icon-btn', 'aria-label': 'Cambiar mi nombre', title: 'Cambiar mi nombre', onclick: renameMe }, icon('pen', 18))),
-          h('button', { class: 'text-btn', onclick: () => { stopHost(); signOut(); showLogin(); } }, 'Salir')),
+          h('button', { class: 'text-btn', onclick: leave }, 'Salir')),
         h('div', { class: 'dim small me-hint' }, 'Toca la foto para cambiarla o mantén pulsado para verla'), picker),
-      search_, resultsEl, incomingEl, groupInvitesEl, friendsEl, groupsEl);
+      accessEl, search_, resultsEl, incomingEl, groupInvitesEl, friendsEl, groupsEl);
     myProfile().then((p) => { myPhoto = p.photo; paintMe(); }).catch(() => {});
-    paintLists(); refresh();
+    paintLists(); paintAccess(); refresh();
     onGroupsChanged = () => refresh();
     timers.push(setInterval(() => { if (!document.hidden) refresh(); }, 45000));
     // cuenta atrás de los corazones
@@ -1639,6 +1762,6 @@ export function openSocial(onClose) {
   }
 
   function close() { timers.forEach(clearInterval); onGroupsChanged = null; root.remove(); onClose?.(); }
-  if (session) showPanel(); else showLogin();
+  route();
   return root;
 }

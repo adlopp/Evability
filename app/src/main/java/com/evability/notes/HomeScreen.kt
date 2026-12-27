@@ -722,7 +722,7 @@ private fun TopRow(version: String, logoSound: Boolean, onAnalyze: () -> Unit, o
             Text("Evability", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = OnSurface, letterSpacing = 0.4.sp)
             Text("v$version", fontSize = 12.sp, color = OnSurfaceDim)
         }
-        RoundIconButton(Icons.Default.People, "Amigos", onSocial, badge = Social.unread.values.any { it } || Social.pending > 0)
+        RoundIconButton(Icons.Default.People, "Amigos", onSocial, badge = Social.unread.values.any { it } || Social.pending > 0 || Social.accessRequests > 0)
         Spacer(Modifier.width(10.dp))
         RoundIconButton(Icons.Default.SmartToy, "Analizar", onAnalyze)
         Spacer(Modifier.width(10.dp))

@@ -54,7 +54,7 @@ class MainActivity : ComponentActivity() {
         Prefs.init(applicationContext)
         Social.load()
         SimpleCounter.load()
-        if (Social.session != null) runCatching {
+        if (Social.approved) runCatching {
             ShareJob.schedule(applicationContext)
             if (Prefs.quickAlerts) FriendsWatch.start(applicationContext)
         }
